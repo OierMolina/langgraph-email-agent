@@ -31,6 +31,22 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+def _heuristic_task_title(subject: str, body: str) -> str:
+    normalized = _normalize(f"{subject} {body}")
+
+    if "factura" in normalized and any(token in normalized for token in ("mandarme", "enviar", "mandar")):
+        return "Enviar factura pendiente"
+    if "confirm" in normalized and "reunion" in normalized:
+        return "Confirmar asistencia a reunion"
+    if any(token in normalized for token in ("corrigelo", "corrige", "error")) and "informe" in normalized:
+        return "Corregir informe pendiente"
+    if "seguimiento" in normalized and "cliente" in normalized:
+        return "Enviar seguimiento al cliente"
+
+    subject = subject.strip()
+    return subject if len(subject) <= 60 else f"Gestionar: {subject[:50].strip()}..."
+
+
 def heuristic_task_proposal(state: EmailAgentState) -> TaskProposal:
     full_text = _normalize(f"{state['subject']} {state['body']}")
     requires_task = any(token in full_text for token in ACTION_HINTS) and not any(
@@ -47,10 +63,9 @@ def heuristic_task_proposal(state: EmailAgentState) -> TaskProposal:
         )
 
     priority = "alta" if any(token in full_text for token in URGENT_HINTS) else "media"
-    subject = state["subject"].strip()
     body = state["body"].strip()
-    task_title = subject if len(subject) <= 60 else f"Gestionar: {subject[:50].strip()}..."
-    task_description = f"Accion propuesta a partir del email: {body}"
+    task_title = _heuristic_task_title(state["subject"], body)
+    task_description = f"Accion pendiente detectada en el email: {body}"
 
     return TaskProposal(
         requires_task=True,
@@ -61,33 +76,28 @@ def heuristic_task_proposal(state: EmailAgentState) -> TaskProposal:
     )
 
 
-def openai_task_proposal(state: EmailAgentState) -> TaskProposal:
-    api_key = os.getenv("OPENAI_API_KEY")
-    model_name = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+def groq_task_proposal(state: EmailAgentState) -> TaskProposal:
+    api_key = os.getenv("GROQ_API_KEY")
+    model_name = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    schema_json = json.dumps(TaskProposal.model_json_schema(), ensure_ascii=True)
     payload = {
         "model": model_name,
-        "input": [
+        "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": build_user_prompt(
-                    subject=state["subject"],
-                    body=state["body"],
-                    sender=state["sender"],
-                    received_at=state["received_at"],
+                "content": (
+                    f"{build_user_prompt(state['subject'], state['body'], state['sender'], state['received_at'])}\n\n"
+                    "Devuelve solo JSON valido que cumpla exactamente este esquema:\n"
+                    f"{schema_json}"
                 ),
             },
         ],
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "task_proposal",
-                "schema": TaskProposal.model_json_schema(),
-            }
-        },
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
     }
     req = request.Request(
-        "https://api.openai.com/v1/responses",
+        "https://api.groq.com/openai/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -97,28 +107,27 @@ def openai_task_proposal(state: EmailAgentState) -> TaskProposal:
     )
 
     with request.urlopen(req, timeout=60) as response:
-        body = json.loads(response.read().decode("utf-8"))
+        response_body = json.loads(response.read().decode("utf-8"))
 
-    output_text = body.get("output_text")
-    if output_text:
-        return TaskProposal.model_validate_json(output_text)
+    choices = response_body.get("choices", [])
+    if not choices:
+        raise ValueError("Groq response did not include choices.")
 
-    for item in body.get("output", []):
-        for content in item.get("content", []):
-            if content.get("type") == "output_text" and content.get("text"):
-                return TaskProposal.model_validate_json(content["text"])
+    content = choices[0].get("message", {}).get("content")
+    if not content:
+        raise ValueError("Groq response did not include message content.")
 
-    raise ValueError("OpenAI response did not contain structured output text.")
+    return TaskProposal.model_validate_json(content)
 
 
 def analyze_email_node(state: EmailAgentState) -> EmailAgentState:
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         proposal = heuristic_task_proposal(state)
         return state | proposal.model_dump()
 
     try:
-        proposal = openai_task_proposal(state)
+        proposal = groq_task_proposal(state)
     except (error.URLError, error.HTTPError, ValueError, TimeoutError):
         proposal = heuristic_task_proposal(state)
     return state | proposal.model_dump()

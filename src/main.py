@@ -17,13 +17,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def print_result(result: dict) -> None:
     print(f"Asunto: {result['subject']}")
-    print(f"Crear tarea: {result['requires_task']}")
+    print(f"Requiere propuesta de tarea: {result['requires_task']}")
     print(f"Motivo: {result['reason']}")
-    print(f"Prioridad: {result['priority'] or 'n/a'}")
-    if result["task_title"]:
-        print(f"Titulo propuesto: {result['task_title']}")
-    if result["task_description"]:
-        print(f"Descripcion propuesta: {result['task_description']}")
+    if result["requires_task"]:
+        print(f"Prioridad propuesta: {result['priority'] or 'n/a'}")
+        if result["task_title"]:
+            print(f"Titulo de la tarea propuesta: {result['task_title']}")
+        if result["task_description"]:
+            print(f"Descripcion de la tarea propuesta: {result['task_description']}")
+    else:
+        print("Propuesta de tarea: no aplica")
     print("")
 
 
